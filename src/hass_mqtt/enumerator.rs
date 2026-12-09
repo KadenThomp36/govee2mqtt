@@ -47,6 +47,10 @@ async fn enumerate_global_entities(
 
 async fn enumerate_scenes(state: &StateHandle, entities: &mut EntityList) -> anyhow::Result<()> {
     if let Some(undoc) = state.get_undoc_client().await {
+        if crate::offline::host_down(crate::offline::APP2_HOST) {
+            log::debug!("Skipping one-click scenes: app2.govee.com is unreachable");
+            return Ok(());
+        }
         match undoc.parse_one_clicks().await {
             Ok(items) => {
                 for oc in items {

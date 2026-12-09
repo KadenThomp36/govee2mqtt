@@ -1,6 +1,7 @@
 use crate::ble::{Base64HexBytes, SetHumidifierMode, SetHumidifierNightlightParams};
 use crate::lan_api::{Client as LanClient, DeviceStatus as LanDeviceStatus, LanDevice};
 use crate::local_scenes::{load_local_scenes, local_scene_names, lookup_local_scene};
+use crate::offline;
 use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient};
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
@@ -606,11 +607,36 @@ impl State {
     }
 
     async fn device_list_library_scenes(&self, device: &Device) -> anyhow::Result<Vec<String>> {
-        // TODO: some plumbing to maintain offline scene controls for preferred-LAN control
+        // Full list (library + snapshots + DIY + music modes) as last
+        // fetched from the Platform API; used while it is unreachable and
+        // in local-only mode.
+        let persisted = offline::scene_names(&device.id);
+
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
-                return Ok(sort_and_dedup_scenes(client.list_scene_names(info).await?));
+                if !offline::host_down(offline::PLATFORM_HOST) {
+                    match client.list_scene_names(info).await {
+                        // Only persist lists fetched while the API was healthy;
+                        // partial lists built from fallbacks would clobber it.
+                        Ok(names) if !offline::host_down(offline::PLATFORM_HOST) => {
+                            offline::record_scene_names(&device.id, &names);
+                            return Ok(sort_and_dedup_scenes(names));
+                        }
+                        Ok(names) if persisted.is_none() => {
+                            return Ok(sort_and_dedup_scenes(names))
+                        }
+                        Ok(_) => {}
+                        Err(err) if persisted.is_none() => return Err(err),
+                        Err(err) => {
+                            log::warn!("list scenes for {device}: {err:#}; using offline snapshot")
+                        }
+                    }
+                }
             }
+        }
+
+        if let Some(names) = persisted {
+            return Ok(sort_and_dedup_scenes(names));
         }
 
         if let Ok(categories) = GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await {
@@ -715,6 +741,21 @@ impl State {
             }
         }
 
+        if offline::local_only() {
+            let why = if device.lan_device.is_some() {
+                "it is not in local-scenes.json or the persisted Govee scene library"
+            } else {
+                "the device has not been discovered on the LAN"
+            };
+            let detail = lan_error
+                .map(|err| format!(" [LAN: {err:#}]"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "Unable to set scene {scene} for {device}: {why} \
+                 (local-only mode: no cloud fallback){detail}"
+            );
+        }
+
         if let Some(err) = lan_error {
             return Err(err.context(format!("Unable to set scene {scene} for {device}")));
         }
@@ -759,11 +800,7 @@ impl State {
 /// Whether Govee's scene library has a LAN-settable entry for this scene.
 async fn lan_scene_in_library(sku: &str, scene: &str) -> bool {
     match GoveeUndocumentedApi::get_scenes_for_device(sku).await {
-        Ok(categories) => categories.iter().any(|cat| {
-            cat.scenes
-                .iter()
-                .any(|s| s.scene_name == scene && s.light_effects.iter().any(|e| e.scene_code != 0))
-        }),
+        Ok(library) => crate::lan_api::find_library_scene(&library, scene).is_some(),
         Err(_) => false,
     }
 }

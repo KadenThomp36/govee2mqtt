@@ -261,27 +261,36 @@ impl LanDevice {
     }
 
     pub async fn set_scene_by_name(&self, scene_name: &str) -> anyhow::Result<()> {
-        for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
-            for scene in category.scenes {
-                for effect in scene.light_effects {
-                    if scene.scene_name == scene_name && effect.scene_code != 0 {
-                        let encoded = Base64HexBytes::encode_for_sku(
-                            "Generic:Light",
-                            &SetSceneCode::new(effect.scene_code, effect.scence_param),
-                        )?
-                        .base64();
-                        log::info!(
-                            "sending scene packet {encoded:x?} for {scene_name}, code {}",
-                            effect.scene_code
-                        );
-                        return self.send_real(encoded).await;
-                    }
-                }
-            }
+        let library = GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await?;
+        if let Some(effect) = find_library_scene(&library, scene_name) {
+            let encoded = Base64HexBytes::encode_for_sku(
+                "Generic:Light",
+                &SetSceneCode::new(effect.scene_code, effect.scence_param.clone()),
+            )?
+            .base64();
+            log::info!(
+                "sending scene packet {encoded:x?} for {scene_name}, code {}",
+                effect.scene_code
+            );
+            return self.send_real(encoded).await;
         }
 
         anyhow::bail!("unable to set scene {scene_name} for {}", self.device);
     }
+}
+
+/// Find the LAN-settable effect for a scene name in a Govee light effect
+/// library (as fetched from app2.govee.com or the offline snapshot).
+pub fn find_library_scene<'a>(
+    library: &'a [crate::undoc_api::LightEffectCategory],
+    scene_name: &str,
+) -> Option<&'a crate::undoc_api::LightEffectEntry> {
+    library
+        .iter()
+        .flat_map(|category| category.scenes.iter())
+        .filter(|scene| scene.scene_name == scene_name)
+        .flat_map(|scene| scene.light_effects.iter())
+        .find(|effect| effect.scene_code != 0)
 }
 
 pub fn boolean_int<'de, D: serde::de::Deserializer<'de>>(

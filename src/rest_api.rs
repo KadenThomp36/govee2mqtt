@@ -142,13 +142,15 @@ impl RestApiClient {
         &self,
         url: T,
     ) -> anyhow::Result<R> {
-        let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?
-            .request(Method::GET, url)
-            .header("Govee-API-Key", &self.key)
-            .send()
-            .await?;
+        let response = crate::offline::send(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                .build()?
+                .request(Method::GET, url)
+                .header("Govee-API-Key", &self.key),
+        )
+        .await?;
 
         http_response_body(response).await
     }
@@ -163,14 +165,16 @@ impl RestApiClient {
         url: T,
         body: &B,
     ) -> anyhow::Result<R> {
-        let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()?
-            .request(method, url)
-            .header("Govee-API-Key", &self.key)
-            .json(body)
-            .send()
-            .await?;
+        let response = crate::offline::send(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                .build()?
+                .request(method, url)
+                .header("Govee-API-Key", &self.key)
+                .json(body),
+        )
+        .await?;
 
         http_response_body(response).await
     }

@@ -165,19 +165,21 @@ impl GoveeUndocumentedApi {
                 allow_stale: false,
             },
             async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .build()?
-                    .request(Method::GET, "https://app2.govee.com/app/v1/account/iot/key")
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("appVersion", APP_VERSION)
-                    .header("clientId", &self.client_id)
-                    .header("clientType", "1")
-                    .header("iotVersion", "0")
-                    .header("timestamp", ms_timestamp())
-                    .header("User-Agent", user_agent())
-                    .send()
-                    .await?;
+                let response = crate::offline::send(
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(30))
+                        .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                        .build()?
+                        .request(Method::GET, "https://app2.govee.com/app/v1/account/iot/key")
+                        .header("Authorization", format!("Bearer {token}"))
+                        .header("appVersion", APP_VERSION)
+                        .header("clientId", &self.client_id)
+                        .header("clientType", "1")
+                        .header("iotVersion", "0")
+                        .header("timestamp", ms_timestamp())
+                        .header("User-Agent", user_agent()),
+                )
+                .await?;
 
                 #[derive(Deserialize, Debug)]
                 #[allow(non_snake_case, dead_code)]
@@ -200,26 +202,28 @@ impl GoveeUndocumentedApi {
     }
 
     async fn login_account_impl(&self) -> anyhow::Result<CacheComputeResult<LoginAccountResponse>> {
-        let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?
-            .request(
-                Method::POST,
-                "https://app2.govee.com/account/rest/account/v1/login",
-            )
-            .header("appVersion", APP_VERSION)
-            .header("clientId", &self.client_id)
-            .header("clientType", "1")
-            .header("iotVersion", "0")
-            .header("timestamp", ms_timestamp())
-            .header("User-Agent", user_agent())
-            .json(&serde_json::json!({
-                "email": self.email,
-                "password": self.password,
-                "client": &self.client_id,
-            }))
-            .send()
-            .await?;
+        let response = crate::offline::send(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                .build()?
+                .request(
+                    Method::POST,
+                    "https://app2.govee.com/account/rest/account/v1/login",
+                )
+                .header("appVersion", APP_VERSION)
+                .header("clientId", &self.client_id)
+                .header("clientType", "1")
+                .header("iotVersion", "0")
+                .header("timestamp", ms_timestamp())
+                .header("User-Agent", user_agent())
+                .json(&serde_json::json!({
+                    "email": self.email,
+                    "password": self.password,
+                    "client": &self.client_id,
+                })),
+        )
+        .await?;
 
         let resp: Response = http_response_body(response).await?;
 
@@ -257,22 +261,24 @@ impl GoveeUndocumentedApi {
     }
 
     pub async fn get_device_list(&self, token: &str) -> anyhow::Result<DevicesResponse> {
-        let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?
-            .request(
-                Method::POST,
-                "https://app2.govee.com/device/rest/devices/v1/list",
-            )
-            .header("Authorization", format!("Bearer {token}"))
-            .header("appVersion", APP_VERSION)
-            .header("clientId", &self.client_id)
-            .header("clientType", "1")
-            .header("iotVersion", "0")
-            .header("timestamp", ms_timestamp())
-            .header("User-Agent", user_agent())
-            .send()
-            .await?;
+        let response = crate::offline::send(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                .build()?
+                .request(
+                    Method::POST,
+                    "https://app2.govee.com/device/rest/devices/v1/list",
+                )
+                .header("Authorization", format!("Bearer {token}"))
+                .header("appVersion", APP_VERSION)
+                .header("clientId", &self.client_id)
+                .header("clientType", "1")
+                .header("iotVersion", "0")
+                .header("timestamp", ms_timestamp())
+                .header("User-Agent", user_agent()),
+        )
+        .await?;
 
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.invalidate_account_login();
@@ -299,16 +305,18 @@ impl GoveeUndocumentedApi {
                 allow_stale: false,
             },
             async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(60))
-                    .build()?
-                    .request(Method::POST, "https://community-api.govee.com/os/v1/login")
-                    .json(&serde_json::json!({
-                        "email": self.email,
-                        "password": self.password,
-                    }))
-                    .send()
-                    .await?;
+                let response = crate::offline::send(
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(60))
+                        .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                        .build()?
+                        .request(Method::POST, "https://community-api.govee.com/os/v1/login")
+                        .json(&serde_json::json!({
+                            "email": self.email,
+                            "password": self.password,
+                        })),
+                )
+                .await?;
 
                 #[derive(Deserialize, Debug)]
                 #[allow(non_snake_case, dead_code)]
@@ -345,7 +353,32 @@ impl GoveeUndocumentedApi {
         .await
     }
 
+    /// Govee's light effect library for a SKU (scene names -> codes).
+    /// Persisted in the offline snapshot; when app2.govee.com is unreachable
+    /// or local-only mode is on, the persisted copy is used.
     pub async fn get_scenes_for_device(sku: &str) -> anyhow::Result<Vec<LightEffectCategory>> {
+        let persisted = crate::offline::scene_library(sku);
+        if crate::offline::local_only() || crate::offline::host_down(crate::offline::APP2_HOST) {
+            if let Some(library) = persisted {
+                return Ok(library);
+            }
+        }
+        match Self::fetch_scenes_for_device(sku).await {
+            Ok(library) => {
+                crate::offline::record_scene_library(sku, &library);
+                Ok(library)
+            }
+            Err(err) => match persisted {
+                Some(library) => {
+                    log::debug!("scene library for {sku}: {err:#}; using offline snapshot");
+                    Ok(library)
+                }
+                None => Err(err),
+            },
+        }
+    }
+
+    async fn fetch_scenes_for_device(sku: &str) -> anyhow::Result<Vec<LightEffectCategory>> {
         let key = format!("scenes-{sku}");
 
         cache_get(
@@ -358,19 +391,21 @@ impl GoveeUndocumentedApi {
                 allow_stale: true,
             },
             async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()?
-                    .request(
-                        Method::GET,
-                        format!(
-                            "https://app2.govee.com/appsku/v1/light-effect-libraries?sku={sku}"
-                        ),
-                    )
-                    .header("AppVersion", APP_VERSION)
-                    .header("User-Agent", user_agent())
-                    .send()
-                    .await?;
+                let response = crate::offline::send(
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                        .build()?
+                        .request(
+                            Method::GET,
+                            format!(
+                                "https://app2.govee.com/appsku/v1/light-effect-libraries?sku={sku}"
+                            ),
+                        )
+                        .header("AppVersion", APP_VERSION)
+                        .header("User-Agent", user_agent()),
+                )
+                .await?;
 
                 let resp: LightEffectLibraryResponse = http_response_body(response).await?;
 
@@ -426,22 +461,24 @@ impl GoveeUndocumentedApi {
                 allow_stale: true,
             },
             async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()?
-                    .request(
-                        Method::GET,
-                        "https://app2.govee.com/bff-app/v1/exec-plat/home",
-                    )
-                    .header("Authorization", format!("Bearer {community_token}"))
-                    .header("appVersion", APP_VERSION)
-                    .header("clientId", &self.client_id)
-                    .header("clientType", "1")
-                    .header("iotVersion", "0")
-                    .header("timestamp", ms_timestamp())
-                    .header("User-Agent", user_agent())
-                    .send()
-                    .await?;
+                let response = crate::offline::send(
+                    reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .connect_timeout(crate::offline::CONNECT_TIMEOUT)
+                        .build()?
+                        .request(
+                            Method::GET,
+                            "https://app2.govee.com/bff-app/v1/exec-plat/home",
+                        )
+                        .header("Authorization", format!("Bearer {community_token}"))
+                        .header("appVersion", APP_VERSION)
+                        .header("clientId", &self.client_id)
+                        .header("clientType", "1")
+                        .header("iotVersion", "0")
+                        .header("timestamp", ms_timestamp())
+                        .header("User-Agent", user_agent()),
+                )
+                .await?;
 
                 if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                     self.invalidate_community_login();

@@ -43,6 +43,10 @@ pub struct Device {
 
     pub last_polled: Option<DateTime<Utc>>,
 
+    /// Room name from the offline snapshot, used when the undocumented
+    /// API is unavailable
+    pub offline_room_name: Option<String>,
+
     active_scene: Option<ActiveSceneInfo>,
 }
 
@@ -134,7 +138,7 @@ impl Device {
         if let Some(info) = &self.undoc_device_info {
             return info.room_name.as_deref();
         }
-        None
+        self.offline_room_name.as_deref()
     }
 
     /// compute a name from the SKU and the last couple of bytes from the
