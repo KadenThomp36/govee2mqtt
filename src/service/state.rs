@@ -306,6 +306,11 @@ impl State {
         device: &Device,
         on: bool,
     ) -> anyhow::Result<()> {
+        if !on {
+            self.device_mut(&device.sku, &device.id)
+                .await
+                .set_active_scene(None);
+        }
         if self
             .try_humidifier_set_nightlight(device, |p| p.on = on)
             .await?
@@ -355,6 +360,11 @@ impl State {
         device: &Device,
         on: bool,
     ) -> anyhow::Result<()> {
+        if !on {
+            self.device_mut(&device.sku, &device.id)
+                .await
+                .set_active_scene(None);
+        }
         if let Some(lan_dev) = &device.lan_device {
             log::info!("Using LAN API to set {device} power state");
             lan_dev.send_turn(on).await?;

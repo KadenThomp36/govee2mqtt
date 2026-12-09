@@ -207,9 +207,16 @@ impl Device {
             .as_ref()
             .map(|prior| *prior != status)
             .unwrap_or(true);
+        let off = !status.on;
         self.lan_device_status.replace(status);
         self.last_lan_device_status_update.replace(Utc::now());
-        self.clear_scene_if_color_changed();
+        // A running scene reports changing colours over LAN, so a colour change
+        // does not mean the scene ended. Keep it until the light is off or HA
+        // sends a non-effect command (those clear it explicitly).
+        if off && self.active_scene.is_some() {
+            log::info!("Clearing reported scene because the light is off");
+            self.active_scene.take();
+        }
         changed
     }
 
@@ -613,5 +620,29 @@ mod test {
 
         let device = Device::new("H6127", "ce");
         assert_eq!(device.name(), "H6127_CE");
+    }
+
+    fn lan_status(on: bool, r: u8) -> LanDeviceStatus {
+        LanDeviceStatus {
+            on,
+            brightness: 100,
+            color: DeviceColor { r, g: 10, b: 20 },
+            color_temperature_kelvin: 0,
+        }
+    }
+
+    #[test]
+    fn lan_polls_keep_the_active_scene_until_off() {
+        let mut device = Device::new("H607C", "51:93:DB:34:5E:21:58:FF");
+        device.set_lan_device_status(lan_status(true, 1));
+        device.set_active_scene(Some("lions"));
+        // A running scene reports changing colours: the scene stays.
+        for r in [50, 120, 200] {
+            device.set_lan_device_status(lan_status(true, r));
+            assert_eq!(device.device_state().unwrap().scene.as_deref(), Some("lions"));
+        }
+        // The light turning off ends it.
+        device.set_lan_device_status(lan_status(false, 200));
+        assert_eq!(device.device_state().unwrap().scene, None);
     }
 }

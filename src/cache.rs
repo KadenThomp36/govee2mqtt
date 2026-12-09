@@ -151,6 +151,15 @@ where
             updater.write(data.as_bytes(), options.hard_ttl)?;
             Ok(value)
         }
+        Err(err) if crate::offline::is_cloud_unavailable(&err) => match cache_entry.take() {
+            // The cloud was not reachable; that says nothing about the request,
+            // so serve prior good data if allowed and never store the failure.
+            Some(entry) if options.allow_stale && matches!(&entry.result, CacheResult::Ok(_)) => {
+                log::warn!("{err:#}, will use prior results");
+                entry.result.into_result()
+            }
+            _ => Err(err),
+        },
         Err(err) => match cache_entry.take() {
             Some(mut entry) if options.allow_stale => {
                 entry.expires = Utc::now() + options.negative_ttl;
@@ -176,5 +185,80 @@ where
                 entry.result.into_result()
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn opts(key: &str, allow_stale: bool) -> CacheGetOptions<'_> {
+        CacheGetOptions {
+            topic: "test-cloud-unavailable",
+            key,
+            soft_ttl: Duration::from_secs(3600),
+            hard_ttl: Duration::from_secs(3600),
+            negative_ttl: Duration::from_secs(900),
+            allow_stale,
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_unavailable_failures_are_not_cached() {
+        let key = format!("login-{}", std::process::id());
+        let err = cache_get::<String, _>(opts(&key, false), async {
+            Err(crate::offline::CloudUnavailable("app2.govee.com unreachable".into()).into())
+        })
+        .await
+        .unwrap_err();
+        assert!(crate::offline::is_cloud_unavailable(&err));
+
+        // The cloud is back: the next call must run, not replay the outage.
+        let ok = cache_get::<String, _>(opts(&key, false), async {
+            Ok(CacheComputeResult::Value("token".to_string()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, "token");
+    }
+
+    #[tokio::test]
+    async fn other_failures_are_still_negatively_cached() {
+        let key = format!("bad-creds-{}", std::process::id());
+        let _ = cache_get::<String, _>(opts(&key, false), async {
+            Err(anyhow::anyhow!("Failed with status 401"))
+        })
+        .await
+        .unwrap_err();
+        let replay = cache_get::<String, _>(opts(&key, false), async {
+            Ok(CacheComputeResult::Value("never".to_string()))
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{replay:#}").contains("401"));
+    }
+
+    #[tokio::test]
+    async fn cloud_unavailable_serves_stale_good_data_without_rewriting() {
+        let key = format!("stale-{}", std::process::id());
+        // Seed a good value that is already past its soft TTL.
+        let _ = cache_get::<String, _>(opts(&key, true), async {
+            Ok(CacheComputeResult::WithTtl("cached".to_string(), Duration::from_secs(0)))
+        })
+        .await
+        .unwrap();
+        let stale = cache_get::<String, _>(opts(&key, true), async {
+            Err(crate::offline::CloudUnavailable("down".into()).into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(stale, "cached");
+        // Expiry was not pushed out by the outage, so the next call refetches.
+        let fresh = cache_get::<String, _>(opts(&key, true), async {
+            Ok(CacheComputeResult::Value("fresh".to_string()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(fresh, "fresh");
     }
 }

@@ -38,6 +38,50 @@ pub fn local_only() -> bool {
     LOCAL_ONLY.load(Ordering::SeqCst)
 }
 
+/// Resolve local-only mode: the CLI flag wins, then GOVEE_LOCAL_ONLY when set,
+/// then `local_only` in the add-on options file. The add-on's upstream run.sh
+/// starts the binary through `with-contenv`, which drops variables exported by
+/// a wrapper script, so the options file is the reliable source in the add-on.
+pub fn resolve_local_only(cli_flag: bool, env: Option<String>, options_path: &std::path::Path) -> bool {
+    if cli_flag {
+        return true;
+    }
+    if let Some(value) = env {
+        return truthy(&value);
+    }
+    std::fs::read(options_path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|v| v.get("local_only").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+pub fn addon_options_path() -> std::path::PathBuf {
+    std::env::var("GOVEE_ADDON_OPTIONS")
+        .unwrap_or_else(|_| "/data/options.json".to_string())
+        .into()
+}
+
+/// The Govee cloud could not be used: local-only mode, a host marked down by
+/// the circuit breaker, or a transport failure (DNS, connect, timeout). These
+/// say nothing about the request itself, so they must never be cached as a
+/// negative result.
+#[derive(Debug)]
+pub struct CloudUnavailable(pub String);
+
+impl std::fmt::Display for CloudUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CloudUnavailable {}
+
+/// True if `err` (or anything it wraps) is a CloudUnavailable.
+pub fn is_cloud_unavailable(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.is::<CloudUnavailable>())
+}
+
 /// Parse a boolean-ish environment value ("true", "1", "yes", "on").
 pub fn truthy(value: &str) -> bool {
     matches!(
@@ -112,13 +156,14 @@ pub async fn send(builder: reqwest::RequestBuilder) -> anyhow::Result<reqwest::R
     let host = request.url().host_str().unwrap_or_default().to_string();
 
     if local_only() {
-        anyhow::bail!("local-only mode: not contacting {host}");
+        return Err(CloudUnavailable(format!("local-only mode: not contacting {host}")).into());
     }
     if let Err(wait) = BREAKER.lock().check(&host, Instant::now()) {
-        anyhow::bail!(
+        return Err(CloudUnavailable(format!(
             "{host} is unreachable (next retry in {}s); skipping request",
             wait.as_secs()
-        );
+        ))
+        .into());
     }
 
     match client.execute(request).await {
@@ -139,7 +184,7 @@ pub async fn send(builder: reqwest::RequestBuilder) -> anyhow::Result<reqwest::R
             } else {
                 log::debug!("Govee cloud: {host} still unreachable: {err}");
             }
-            Err(err.into())
+            Err(CloudUnavailable(format!("{err}")).into())
         }
     }
 }
@@ -692,5 +737,50 @@ mod test {
         assert!(truthy("YES"));
         assert!(!truthy("false"));
         assert!(!truthy(""));
+    }
+
+    #[test]
+    fn resolve_local_only_precedence() {
+        let dir = std::env::temp_dir().join(format!("govee-opts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let on = dir.join("on.json");
+        let off = dir.join("off.json");
+        let missing = dir.join("missing.json");
+        std::fs::write(&on, r#"{"local_only": true, "scan": "1.2.3.4"}"#).unwrap();
+        std::fs::write(&off, r#"{"scan": "1.2.3.4"}"#).unwrap();
+
+        // options file is the add-on's source of truth
+        assert!(resolve_local_only(false, None, &on));
+        assert!(!resolve_local_only(false, None, &off));
+        assert!(!resolve_local_only(false, None, &missing));
+        // CLI flag wins
+        assert!(resolve_local_only(true, None, &off));
+        // an explicit env value wins over the file, either way
+        assert!(!resolve_local_only(false, Some("false".into()), &on));
+        assert!(resolve_local_only(false, Some("1".into()), &off));
+        // a corrupt file means "not local-only"
+        std::fs::write(&on, "{not json").unwrap();
+        assert!(!resolve_local_only(false, None, &on));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloud_unavailable_is_detected_through_context() {
+        let err: anyhow::Error = CloudUnavailable("app2.govee.com is unreachable".into()).into();
+        assert!(is_cloud_unavailable(&err));
+        let wrapped = err.context("login").context("startup");
+        assert!(is_cloud_unavailable(&wrapped));
+        assert!(!is_cloud_unavailable(&anyhow::anyhow!("Failed with status 429")));
+    }
+
+    #[tokio::test]
+    async fn transport_failure_is_cloud_unavailable() {
+        // Nothing listens on the discard port; the connect is refused.
+        let client = reqwest::Client::new();
+        let err = send(client.get("http://127.0.0.1:9/x")).await.unwrap_err();
+        assert!(is_cloud_unavailable(&err), "{err:#}");
+        // and the breaker now short-circuits with the same classification
+        let err = send(client.get("http://127.0.0.1:9/x")).await.unwrap_err();
+        assert!(is_cloud_unavailable(&err), "{err:#}");
     }
 }

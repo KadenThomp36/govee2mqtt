@@ -386,10 +386,11 @@ impl ServeCommand {
         log::info!("Starting service. version {}", govee_version());
         let state = Arc::new(crate::service::state::State::new());
 
-        let local_only = self.local_only
-            || std::env::var("GOVEE_LOCAL_ONLY")
-                .map(|v| offline::truthy(&v))
-                .unwrap_or(false);
+        let local_only = offline::resolve_local_only(
+            self.local_only,
+            std::env::var("GOVEE_LOCAL_ONLY").ok(),
+            &offline::addon_options_path(),
+        );
         offline::set_local_only(local_only);
 
         offline::log_snapshot_summary();
