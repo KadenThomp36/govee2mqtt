@@ -648,7 +648,30 @@ impl State {
         device: &Device,
         scene: &str,
     ) -> anyhow::Result<()> {
-        // TODO: some plumbing to maintain offline scene controls for preferred-LAN control
+        // Prefer LAN: set_scene_by_name resolves the scene code from Govee's
+        // scene library and sends a ptReal packet locally. Scenes that are not
+        // in the library (user snapshots, DIY) fail here and fall through to
+        // the Platform API below.
+        let mut lan_error = None;
+        if let Some(lan_dev) = &device.lan_device {
+            log::info!("Using LAN API to set {device} to scene {scene}");
+            match lan_dev.set_scene_by_name(scene).await {
+                Ok(()) => {
+                    self.device_mut(&device.sku, &device.id)
+                        .await
+                        .set_active_scene(Some(scene));
+                    return Ok(());
+                }
+                Err(err) => {
+                    log::info!(
+                        "LAN API could not set {device} to scene {scene}: {err:#}; \
+                         trying Platform API"
+                    );
+                    lan_error = Some(err);
+                }
+            }
+        }
+
         let avoid_platform_api = device.avoid_platform_api();
 
         if !avoid_platform_api {
@@ -664,14 +687,8 @@ impl State {
             }
         }
 
-        if let Some(lan_dev) = &device.lan_device {
-            log::info!("Using LAN API to set {device} to scene {scene}");
-            lan_dev.set_scene_by_name(scene).await?;
-
-            self.device_mut(&device.sku, &device.id)
-                .await
-                .set_active_scene(Some(scene));
-            return Ok(());
+        if let Some(err) = lan_error {
+            return Err(err.context(format!("Unable to set scene {scene} for {device}")));
         }
 
         anyhow::bail!("Unable to set scene for {device}");
