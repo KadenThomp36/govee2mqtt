@@ -1,5 +1,6 @@
 use crate::ble::{Base64HexBytes, SetHumidifierMode, SetHumidifierNightlightParams};
 use crate::lan_api::{Client as LanClient, DeviceStatus as LanDeviceStatus, LanDevice};
+use crate::local_scenes::{load_local_scenes, local_scene_names, lookup_local_scene};
 use crate::platform_api::{DeviceCapability, DeviceType, GoveeApiClient};
 use crate::service::coordinator::Coordinator;
 use crate::service::device::Device;
@@ -597,6 +598,14 @@ impl State {
     }
 
     pub async fn device_list_scenes(&self, device: &Device) -> anyhow::Result<Vec<String>> {
+        let names = self.device_list_library_scenes(device).await?;
+        Ok(merge_local_scene_names(
+            names,
+            local_scene_names(&load_local_scenes(), &device.id),
+        ))
+    }
+
+    async fn device_list_library_scenes(&self, device: &Device) -> anyhow::Result<Vec<String>> {
         // TODO: some plumbing to maintain offline scene controls for preferred-LAN control
         if let Some(client) = self.get_platform_client().await {
             if let Some(info) = &device.http_device_info {
@@ -648,12 +657,31 @@ impl State {
         device: &Device,
         scene: &str,
     ) -> anyhow::Result<()> {
-        // Prefer LAN: set_scene_by_name resolves the scene code from Govee's
-        // scene library and sends a ptReal packet locally. Scenes that are not
-        // in the library (user snapshots, DIY) fail here and fall through to
-        // the Platform API below.
         let mut lan_error = None;
         if let Some(lan_dev) = &device.lan_device {
+            // Local overrides: pre-captured ptReal packets for scenes that are
+            // not in Govee's scene library (snapshots, DIY, music modes).
+            let overrides = load_local_scenes();
+            if let Some((name, packets)) = lookup_local_scene(&overrides, &device.id, scene) {
+                self.lan_ensure_power_on(device, lan_dev).await?;
+                log::info!(
+                    "Using LAN API to set {device} to local scene {name} ({n} packets)",
+                    n = packets.len()
+                );
+                lan_dev.send_real(packets.to_vec()).await?;
+                self.device_mut(&device.sku, &device.id)
+                    .await
+                    .set_active_scene(Some(name));
+                return Ok(());
+            }
+
+            // Prefer LAN: set_scene_by_name resolves the scene code from Govee's
+            // scene library and sends a ptReal packet locally. Scenes that are not
+            // in the library (user snapshots, DIY) fail here and fall through to
+            // the Platform API below.
+            if lan_scene_in_library(&device.sku, scene).await {
+                self.lan_ensure_power_on(device, lan_dev).await?;
+            }
             log::info!("Using LAN API to set {device} to scene {scene}");
             match lan_dev.set_scene_by_name(scene).await {
                 Ok(()) => {
@@ -694,6 +722,24 @@ impl State {
         anyhow::bail!("Unable to set scene for {device}");
     }
 
+    /// ptReal scene packets do not include a power-on, so turn the light on
+    /// over LAN first if it isn't known to be on.
+    async fn lan_ensure_power_on(
+        self: &Arc<Self>,
+        device: &Device,
+        lan_dev: &LanDevice,
+    ) -> anyhow::Result<()> {
+        if device.device_state().map(|s| s.on).unwrap_or(false) {
+            return Ok(());
+        }
+        log::info!("Using LAN API to power on {device} before setting a scene");
+        lan_dev.send_turn(true).await?;
+        if let Err(err) = self.poll_lan_api(lan_dev, |status| status.on).await {
+            log::warn!("Polling {device} after power on failed: {err:#}");
+        }
+        Ok(())
+    }
+
     // Take care not to call this while you hold a mutable device
     // reference, as that will deadlock!
     pub async fn notify_of_state_change(self: &Arc<Self>, device_id: &str) -> anyhow::Result<()> {
@@ -710,8 +756,55 @@ impl State {
     }
 }
 
+/// Whether Govee's scene library has a LAN-settable entry for this scene.
+async fn lan_scene_in_library(sku: &str, scene: &str) -> bool {
+    match GoveeUndocumentedApi::get_scenes_for_device(sku).await {
+        Ok(categories) => categories.iter().any(|cat| {
+            cat.scenes
+                .iter()
+                .any(|s| s.scene_name == scene && s.light_effects.iter().any(|e| e.scene_code != 0))
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Append local override scene names that aren't already present
+/// (case-insensitively), then sort and dedup.
+pub fn merge_local_scene_names(mut names: Vec<String>, local: Vec<String>) -> Vec<String> {
+    for name in local {
+        let lower = name.to_lowercase();
+        if !names.iter().any(|n| n.to_lowercase() == lower) {
+            names.push(name);
+        }
+    }
+    sort_and_dedup_scenes(names)
+}
+
 pub fn sort_and_dedup_scenes(mut scenes: Vec<String>) -> Vec<String> {
     scenes.sort_by_key(|s| s.to_ascii_lowercase());
     scenes.dedup();
     scenes
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn merge_local_scene_names_appends_missing() {
+        let library = vec!["Aurora".to_string(), "party mode".to_string()];
+        let local = vec!["Party Mode".to_string(), "lions".to_string()];
+        k9::assert_equal!(
+            merge_local_scene_names(library, local),
+            vec![
+                "Aurora".to_string(),
+                "lions".to_string(),
+                "party mode".to_string()
+            ]
+        );
+        k9::assert_equal!(
+            merge_local_scene_names(vec![], vec!["b".to_string(), "a".to_string()]),
+            vec!["a".to_string(), "b".to_string()]
+        );
+    }
 }
