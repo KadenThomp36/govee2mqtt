@@ -64,7 +64,13 @@ struct ActiveSceneInfo {
     pub name: String,
     pub color: crate::lan_api::DeviceColor,
     pub kelvin: u32,
+    /// When the scene was set; LAN "off" reports just after this are stale
+    /// replies to polls sent before the light powered on.
+    pub since: std::time::Instant,
 }
+
+/// Ignore LAN "off" reports for this long after a scene is set.
+const SCENE_OFF_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Represents the device state; synthesized from the various
 /// sources of facts that we have in the Device
@@ -213,7 +219,12 @@ impl Device {
         // A running scene reports changing colours over LAN, so a colour change
         // does not mean the scene ended. Keep it until the light is off or HA
         // sends a non-effect command (those clear it explicitly).
-        if off && self.active_scene.is_some() {
+        let settled = self
+            .active_scene
+            .as_ref()
+            .map(|info| info.since.elapsed() >= SCENE_OFF_GRACE)
+            .unwrap_or(false);
+        if off && settled {
             log::info!("Clearing reported scene because the light is off");
             self.active_scene.take();
         }
@@ -392,6 +403,7 @@ impl Device {
                     name: scene.to_string(),
                     color,
                     kelvin,
+                    since: std::time::Instant::now(),
                 });
             }
         }
@@ -641,7 +653,14 @@ mod test {
             device.set_lan_device_status(lan_status(true, r));
             assert_eq!(device.device_state().unwrap().scene.as_deref(), Some("lions"));
         }
-        // The light turning off ends it.
+        // A stale "off" right after the scene was set is ignored...
+        device.set_lan_device_status(lan_status(false, 200));
+        assert_eq!(device.device_state().unwrap().scene.as_deref(), Some("lions"));
+        // ...but once the grace period has passed, the light turning off ends it.
+        device.set_lan_device_status(lan_status(true, 200));
+        if let Some(info) = device.active_scene.as_mut() {
+            info.since = std::time::Instant::now() - SCENE_OFF_GRACE;
+        }
         device.set_lan_device_status(lan_status(false, 200));
         assert_eq!(device.device_state().unwrap().scene, None);
     }

@@ -287,6 +287,22 @@ async fn mqtt_light_command(
     } else {
         let mut power_on = true;
 
+        // Upstream relies on brightness/colour commands waking the light. That
+        // holds for the cloud APIs but not reliably over LAN, so power on first
+        // when the light isn't known to be on. (Effects power on in
+        // device_set_scene.)
+        let sets_look = command.brightness.is_some()
+            || command.color.is_some()
+            || command.color_temp.is_some();
+        let known_on = device.device_state().map(|s| s.on).unwrap_or(false);
+        if is_light && sets_look && command.effect.is_none() && !known_on {
+            log::info!("{device} is not known to be on; powering on before applying the command");
+            state
+                .device_light_power_on(&device, true)
+                .await
+                .context("mqtt_light_command: state.device_light_power_on")?;
+        }
+
         if let Some(brightness) = command.brightness {
             state
                 .device_set_brightness(&device, brightness)
